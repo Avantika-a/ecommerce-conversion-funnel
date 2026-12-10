@@ -1,0 +1,5 @@
+model,users,positives,auc_exact
+boosted_tree,104315,221,0.8918
+logistic_regression,104315,221,0.8801
+baseline_funnel_depth,104315,221,0.8491
+baseline_recency,104315,221,0.6539

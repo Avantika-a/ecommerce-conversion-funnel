@@ -120,22 +120,25 @@ GROUP BY week
 ORDER BY week;
 
 -- name: item_view_to_purchase
--- Which product categories get viewed but not bought? Uses the nested items array.
+-- Which products get viewed but not bought? Uses the nested items array.
+-- Grouped by item_name, not item_category: in this sample, view events carry path-style categories
+-- ("Home/Apparel/Men's / Unisex/") while purchase events carry flat ones ("Apparel"), so a category
+-- join reports ~0 buyers for almost every category. Product names are consistent across events.
 WITH item_events AS (
-  SELECT e.event_name, e.user_pseudo_id, i.item_category
+  SELECT e.event_name, e.user_pseudo_id, i.item_name
   FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_*` e,
        UNNEST(e.items) AS i
   WHERE e.event_name IN ('view_item', 'add_to_cart', 'purchase')
-    AND i.item_category IS NOT NULL AND i.item_category NOT IN ('', '(not set)')
+    AND i.item_name IS NOT NULL AND i.item_name NOT IN ('', '(not set)')
 )
-SELECT item_category,
+SELECT item_name,
        COUNT(DISTINCT IF(event_name = 'view_item', user_pseudo_id, NULL))   AS viewers,
        COUNT(DISTINCT IF(event_name = 'add_to_cart', user_pseudo_id, NULL)) AS carters,
        COUNT(DISTINCT IF(event_name = 'purchase', user_pseudo_id, NULL))    AS buyers,
        ROUND(100 * COUNT(DISTINCT IF(event_name = 'purchase', user_pseudo_id, NULL))
              / NULLIF(COUNT(DISTINCT IF(event_name = 'view_item', user_pseudo_id, NULL)), 0), 2) AS view_to_buy_pct
 FROM item_events
-GROUP BY item_category
-HAVING viewers >= 500
+GROUP BY item_name
+HAVING viewers >= 1000
 ORDER BY viewers DESC
 LIMIT 15;

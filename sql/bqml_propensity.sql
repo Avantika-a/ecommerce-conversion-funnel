@@ -6,14 +6,15 @@
 --   test:  features from Dec 2020, label = purchased in Jan 2021
 -- Replace `YOUR_PROJECT.ga4_ml` with a dataset you own (create it first in the US location).
 -- Cost: the sample is ~4 GB; these statements scan it a few times (well inside the 1 TB free tier).
---
--- STATUS: written to run as-is but not executed by the author (no GCP project in the build environment).
+-- Runs in the free BigQuery sandbox (results in results/propensity_*.csv; training took ~19 min).
 
 -- Run the whole file as one BigQuery script (DECLARE must come first).
 -- 1. Feature table builder, parameterised by month ------------------------------------------------
 DECLARE months ARRAY<STRUCT<split STRING, feat_start STRING, feat_end STRING, label_start STRING, label_end STRING>>
   DEFAULT [STRUCT('train', '20201101', '20201130', '20201201', '20201231'),
            STRUCT('test',  '20201201', '20201231', '20210101', '20210131')];
+
+CREATE SCHEMA IF NOT EXISTS `YOUR_PROJECT.ga4_ml` OPTIONS (location = 'US');
 
 CREATE OR REPLACE TABLE `YOUR_PROJECT.ga4_ml.propensity_features` AS
 WITH windows AS (SELECT * FROM UNNEST(months)),
@@ -74,10 +75,38 @@ UNION ALL
 SELECT 'boosted_tree', * FROM ML.EVALUATE(MODEL `YOUR_PROJECT.ga4_ml.propensity_xgb`,
   (SELECT * EXCEPT (split, user_pseudo_id) FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'));
 
+-- 3b. Exact rank-based (Mann-Whitney) AUC for both models and two rule-based baselines ------------
+-- ML.EVALUATE's roc_auc is computed from binned thresholds; this checks it exactly, ties averaged.
+-- name: propensity_auc_exact
+WITH s AS (
+  SELECT 'boosted_tree' AS model, label, (SELECT p.prob FROM UNNEST(predicted_label_probs) AS p WHERE p.label) AS score
+  FROM ML.PREDICT(MODEL `YOUR_PROJECT.ga4_ml.propensity_xgb`, (SELECT * FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'))
+  UNION ALL
+  SELECT 'logistic_regression', label, (SELECT p.prob FROM UNNEST(predicted_label_probs) AS p WHERE p.label)
+  FROM ML.PREDICT(MODEL `YOUR_PROJECT.ga4_ml.propensity_logreg`, (SELECT * FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'))
+  UNION ALL  -- baseline: more recent visitors are more likely to buy
+  SELECT 'baseline_recency', label, -CAST(days_since_last_visit AS FLOAT64)
+  FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'
+  UNION ALL  -- baseline: rank by deepest funnel step reached (purchase > checkout > cart > views)
+  SELECT 'baseline_funnel_depth', label,
+         CAST(purchases * 1000 + checkouts * 100 + add_to_carts * 10 + LEAST(item_views, 9) AS FLOAT64)
+  FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'
+),
+r AS (
+  SELECT model, label,
+         (RANK() OVER (PARTITION BY model ORDER BY score) * 2
+          + COUNT(*) OVER (PARTITION BY model, CAST(score AS STRING)) - 1) / 2 AS avg_rank
+  FROM s
+)
+SELECT model, COUNT(*) AS users, COUNTIF(label) AS positives,
+       ROUND((SUM(IF(label, avg_rank, 0)) - COUNTIF(label) * (COUNTIF(label) + 1) / 2)
+             / (COUNTIF(label) * COUNTIF(NOT label)), 4) AS auc_exact
+FROM r GROUP BY model ORDER BY auc_exact DESC;
+
 -- 4. Lift by score decile on the test snapshot (the number marketing teams act on) ---------------
 -- name: propensity_lift
 WITH scored AS (
-  SELECT label, (SELECT prob FROM UNNEST(predicted_label_probs) WHERE label) AS p
+  SELECT label, (SELECT p.prob FROM UNNEST(predicted_label_probs) AS p WHERE p.label) AS p
   FROM ML.PREDICT(MODEL `YOUR_PROJECT.ga4_ml.propensity_xgb`,
        (SELECT * FROM `YOUR_PROJECT.ga4_ml.propensity_features` WHERE split = 'test'))
 )
